@@ -3,6 +3,7 @@
 
 #include "ancs_ble.h"
 #ifdef USE_ESP_IDF
+#include <cinttypes>
 #include <cstring>
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -628,7 +629,7 @@ static void handle_notification_source(const uint8_t *buf, uint16_t len, ConnSta
   }
 
   if (protocol::is_pre_existing(ns)) {
-    ESP_LOGV(TAG, "discard pre-existing uid=%u", ns.uid);
+    ESP_LOGV(TAG, "discard pre-existing uid=%" PRIu32, ns.uid);
     return;
   }
 
@@ -958,7 +959,7 @@ void AncsBle::request_attributes(uint32_t uid, const std::string &device_name) {
   const char *peer = device_name.empty() ? nullptr : device_name.c_str();
   uint16_t conn_handle = lookup_uid_route(uid, peer);
   if (conn_handle == BLE_HS_CONN_HANDLE_NONE) {
-    ESP_LOGW(TAG, "request_attributes: no route for uid=%u", uid);
+    ESP_LOGW(TAG, "request_attributes: no route for uid=%" PRIu32, uid);
     return;
   }
   ConnState *slot = find_slot(conn_handle);
