@@ -43,7 +43,8 @@ class AncsBle {
  public:
   // Called once from AncsComponent::setup() (main task).
   void init(const BleConfig &cfg);
-  // Called every AncsComponent::loop() — applies deferred adv override.
+  // Called every AncsComponent::loop() — runs the encryption watchdog and
+  // applies the deferred adv override.
   void loop();
 
   // Non-blocking dequeue. Returns false if empty. Called from the ESPHome loop.
