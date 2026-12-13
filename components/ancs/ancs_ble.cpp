@@ -80,6 +80,7 @@ static inline const ble_uuid_t *u128p(ble_uuid128_t *u) {
 struct ConnState {
   bool active{false};
   bool ancs_ready{false};  // true once CONNECTED event has been pushed
+  bool svc_disc_started{false};  // true once ANCS GATT service discovery has been kicked off
   uint16_t conn_handle{BLE_HS_CONN_HANDLE_NONE};
   uint16_t ns_handle{0};
   uint16_t cp_handle{0};
@@ -333,6 +334,30 @@ static void write_cccd_enable(uint16_t conn_handle, uint16_t val_handle);
 static void start_advertising();
 
 // ---------------------------------------------------------------------------
+// start_ancs_discovery — begins ANCS GATT service discovery on an encrypted
+// connection, at most once per connection.
+//
+// Both BLE_GAP_EVENT_CONNECT (the "already encrypted" fast-reconnect path)
+// and BLE_GAP_EVENT_ENC_CHANGE can fire for the same connection, in either
+// order, depending on iOS timing. NimBLE allows only one GATTC procedure per
+// connection; when two DISC_ALL_SVCS procedures overlap, the peer's Read By
+// Group Type responses get crossed between the parsers and both procedures
+// die with BLE_HS_EBADDATA (svc disc error status=10), after which iOS drops
+// the link. The per-slot flag makes discovery start exactly once.
+// ---------------------------------------------------------------------------
+static void start_ancs_discovery(uint16_t conn_handle) {
+  ConnState *slot = find_slot(conn_handle);
+  if (!slot || slot->svc_disc_started)
+    return;
+  slot->svc_disc_started = true;
+  int rc = ble_gattc_disc_all_svcs(conn_handle, on_disc_svc, NULL);
+  if (rc != 0) {
+    ESP_LOGE(TAG, "ble_gattc_disc_all_svcs failed rc=%d — terminating", rc);
+    ble_gap_terminate(conn_handle, 0x13);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // read_device_name_cb — fires after reading the iPhone's GAP Device Name
 // (0x2A00). Pushes the CONNECTED event so the name is available immediately.
 // ---------------------------------------------------------------------------
@@ -422,12 +447,11 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg) {
             // NimBLE dispatched ENC_CHANGE before CONNECT (iOS fast-reconnect
             // quirk). The slot didn't exist yet so it was ignored. Start
             // discovery now instead of waiting for an enc_change that won't come.
+            // If the events arrive in the opposite order (CONNECT first, then a
+            // late ENC_CHANGE), the per-slot flag in start_ancs_discovery()
+            // makes the second path a no-op — discovery must start exactly once.
             ESP_LOGI(TAG, "connected handle=%u — already encrypted, starting ANCS discovery", slot->conn_handle);
-            int rc = ble_gattc_disc_all_svcs(slot->conn_handle, on_disc_svc, NULL);
-            if (rc != 0) {
-              ESP_LOGE(TAG, "ble_gattc_disc_all_svcs failed rc=%d — terminating", rc);
-              ble_gap_terminate(slot->conn_handle, 0x13);
-            }
+            start_ancs_discovery(slot->conn_handle);
           } else {
             ESP_LOGI(TAG, "connected handle=%u — bonded peer, waiting for LTK encryption", slot->conn_handle);
           }
@@ -473,11 +497,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg) {
         struct ble_gap_conn_desc desc;
         if (ble_gap_conn_find(enc_handle, &desc) == 0 && desc.sec_state.encrypted) {
           ESP_LOGI(TAG, "encrypted — starting ANCS service discovery");
-          int rc = ble_gattc_disc_all_svcs(enc_handle, on_disc_svc, NULL);
-          if (rc != 0) {
-            ESP_LOGE(TAG, "ble_gattc_disc_all_svcs failed rc=%d — terminating", rc);
-            ble_gap_terminate(enc_handle, 0x13);
-          }
+          start_ancs_discovery(enc_handle);
         } else {
           ESP_LOGW(TAG, "enc_change ok but not encrypted — skipping discovery");
         }
