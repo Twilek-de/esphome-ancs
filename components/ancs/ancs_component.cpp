@@ -151,10 +151,14 @@ void AncsComponent::publish_advertised_name_() {
 #endif
 
 std::string AncsComponent::resolve_name() const {
-  // get_mac_address() returns 12 lowercase hex chars (no separators).
-  std::string mac6 = get_mac_address();
-  if (mac6.size() > 6)
-    mac6 = mac6.substr(mac6.size() - 6);
+  // Use the last 3 MAC bytes as 6 lowercase hex chars (no separators), matching
+  // the suffix ESPHome appends for `name_add_mac_suffix`. get_mac_address_raw()
+  // has a stable API across ESPHome versions (the allocating get_mac_address()
+  // moved from core/helpers.h to core/alloc_helpers.h in 2026.10+).
+  uint8_t mac[6];
+  get_mac_address_raw(mac);
+  char mac6[7];
+  snprintf(mac6, sizeof(mac6), "%02x%02x%02x", mac[3], mac[4], mac[5]);
   return resolve_ble_name(base_name_, name_configured_, App.get_name(), mac6, name_suffix_);
 }
 
