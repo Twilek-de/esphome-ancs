@@ -19,6 +19,7 @@
 #include "services/gatt/ble_svc_gatt.h"
 #include "esphome/core/helpers.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 
 extern "C" void ble_store_config_init(void);
 
@@ -81,6 +82,9 @@ struct ConnState {
   bool active{false};
   bool ancs_ready{false};  // true once CONNECTED event has been pushed
   bool svc_disc_started{false};  // true once ANCS GATT service discovery has been kicked off
+  bool encrypted{false};  // link encryption state (from CONNECT desc / ENC_CHANGE)
+  uint64_t connect_us{0};  // esp_timer_get_time() at CONNECT (encryption watchdog base)
+  bool enc_kicked{false};  // watchdog already sent one SMP security request
   uint16_t conn_handle{BLE_HS_CONN_HANDLE_NONE};
   uint16_t ns_handle{0};
   uint16_t cp_handle{0};
@@ -93,6 +97,19 @@ struct ConnState {
 };
 
 static ConnState s_conns[CONFIG_BT_NIMBLE_MAX_CONNECTIONS];
+
+// If a connection stays unencrypted this long after CONNECT, the encryption
+// watchdog (AncsBle::loop) fires a single SMP security request. On a bonded
+// reconnect the iPhone normally starts LL encryption itself; if it does not
+// (bond desync, or iOS ignoring the reconnect) neither side ever begins
+// encryption and the link dies at the supervision timeout (disconnect
+// reason=520) with discovery never running. One delayed kick — only after
+// encryption has demonstrably not started — breaks the deadlock without
+// racing an in-flight LL_START_ENC (which would cause enc_change status=13).
+// 2 s is safely after iOS's normal (near-immediate) encryption start on
+// reconnect, yet leaves >1 s of headroom before the observed ~3.2 s
+// supervision-timeout teardown.
+static constexpr uint32_t k_enc_watchdog_delay_ms = 2000;
 
 // UID → conn_handle routing table (circular buffer, 2× max-connections entries).
 // Populated on every NOTIF_ADDED so request_attributes(uid) can find the right slot.
@@ -429,6 +446,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg) {
           ble_gap_terminate(event->connect.conn_handle, 0x13);
           return 0;
         }
+        slot->connect_us = esp_timer_get_time();
         // For bonded peers iOS automatically starts LL encryption on reconnect.
         // Sending a Security Request while LL_START_ENC is already in flight
         // makes iOS respond with SMP Pairing Failed (0x0D), causing the
@@ -451,6 +469,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg) {
             // late ENC_CHANGE), the per-slot flag in start_ancs_discovery()
             // makes the second path a no-op — discovery must start exactly once.
             ESP_LOGI(TAG, "connected handle=%u — already encrypted, starting ANCS discovery", slot->conn_handle);
+            slot->encrypted = true;
             start_ancs_discovery(slot->conn_handle);
           } else {
             ESP_LOGI(TAG, "connected handle=%u — bonded peer, waiting for LTK encryption", slot->conn_handle);
@@ -497,6 +516,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg) {
         struct ble_gap_conn_desc desc;
         if (ble_gap_conn_find(enc_handle, &desc) == 0 && desc.sec_state.encrypted) {
           ESP_LOGI(TAG, "encrypted — starting ANCS service discovery");
+          slot->encrypted = true;
           start_ancs_discovery(enc_handle);
         } else {
           ESP_LOGW(TAG, "enc_change ok but not encrypted — skipping discovery");
@@ -894,6 +914,36 @@ void AncsBle::init(const BleConfig &cfg) {
 }
 
 void AncsBle::loop() {
+  // --- Encryption watchdog ---
+  // A bonded reconnect can deadlock: the ESP32 holds a bond (so it deliberately
+  // does NOT send a security request — see CONNECT handler) but the iPhone never
+  // initiates LL encryption (bond desync on the iOS side). Nobody encrypts, the
+  // link sits in plaintext until the supervision timeout kills it (reason=520)
+  // and ANCS discovery never runs. Fire one SMP security request per connection
+  // if it is still unencrypted k_enc_watchdog_delay_ms after CONNECT. On the
+  // slave side ble_gap_security_initiate() sends an SMP Security Request, which
+  // makes iOS start encryption (bonded) or pairing (bond lost on its side).
+  // NimBLE returns EALREADY if an SMP procedure is already running, so a kick
+  // can never disrupt an in-flight pairing/encryption.
+  const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+  for (auto &slot : s_conns) {
+    if (!slot.active || slot.encrypted || slot.enc_kicked)
+      continue;
+    if (now_ms - (uint32_t)(slot.connect_us / 1000) < k_enc_watchdog_delay_ms)
+      continue;
+    // Re-check under the host lock: encryption may have completed while the
+    // ENC_CHANGE dispatch lagged a few ms behind this check.
+    struct ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(slot.conn_handle, &desc) == 0 && desc.sec_state.encrypted) {
+      slot.encrypted = true;
+      continue;
+    }
+    slot.enc_kicked = true;
+    ESP_LOGW(TAG, "handle=%u unencrypted %ums after connect — sending SMP security request",
+             slot.conn_handle, now_ms - (uint32_t)(slot.connect_us / 1000));
+    ble_gap_security_initiate(slot.conn_handle);
+  }
+
   // Deferred advertisement override — must run from the main-loop task (not from
   // a NimBLE callback) because ble_gap_adv_set_data() blocks on an HCI response.
   if (!s_adv_override_pending)
