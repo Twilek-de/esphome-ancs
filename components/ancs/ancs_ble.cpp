@@ -80,11 +80,11 @@ static inline const ble_uuid_t *u128p(ble_uuid128_t *u) {
 
 struct ConnState {
   bool active{false};
-  bool ancs_ready{false};  // true once CONNECTED event has been pushed
+  bool ancs_ready{false};        // true once CONNECTED event has been pushed
   bool svc_disc_started{false};  // true once ANCS GATT service discovery has been kicked off
-  bool encrypted{false};  // link encryption state (from CONNECT desc / ENC_CHANGE)
-  uint64_t connect_us{0};  // esp_timer_get_time() at CONNECT (encryption watchdog base)
-  bool enc_kicked{false};  // watchdog already sent one SMP security request
+  bool encrypted{false};         // link encryption state (from CONNECT desc / ENC_CHANGE)
+  uint64_t connect_us{0};        // esp_timer_get_time() at CONNECT (encryption watchdog base)
+  bool enc_kicked{false};        // watchdog already sent one SMP security request
   uint16_t conn_handle{BLE_HS_CONN_HANDLE_NONE};
   uint16_t ns_handle{0};
   uint16_t cp_handle{0};
@@ -93,6 +93,17 @@ struct ConnState {
   bool fetch_pending{false};
   uint32_t fetch_uid{0};
   protocol::Category fetch_category{protocol::Category::OTHER};
+  // Attribute-fetch bookkeeping (upstream issue #37): fetch_pending must be
+  // released when the iPhone rejects a request (e.g. a call notification
+  // already removed) or it silently blocks every later notification until
+  // reconnect. Bursts are queued instead of dropped.
+  uint64_t fetch_started_us{0};
+  uint32_t fetch_seq{0};  // increments per started fetch; tags write callbacks so late ATT
+                          // errors from a superseded request are ignored (see on_cp_write)
+  static constexpr uint8_t kFetchQueueLen = 8;
+  uint32_t q_uid[kFetchQueueLen]{};
+  protocol::Category q_cat[kFetchQueueLen]{};
+  uint8_t q_len{0};
   char peer_name_buf[64]{};
 };
 
@@ -348,7 +359,6 @@ static int on_disc_svc(uint16_t conn_handle, const struct ble_gatt_error *error,
 static int on_disc_chr(uint16_t conn_handle, const struct ble_gatt_error *error, const struct ble_gatt_chr *chr,
                        void *arg);
 static void write_cccd_enable(uint16_t conn_handle, uint16_t val_handle);
-static void start_advertising();
 
 // ---------------------------------------------------------------------------
 // start_ancs_discovery — begins ANCS GATT service discovery on an encrypted
@@ -413,7 +423,9 @@ static int read_device_name_cb(uint16_t conn_handle, const struct ble_gatt_error
 // ---------------------------------------------------------------------------
 static void write_cccd_enable(uint16_t conn_handle, uint16_t val_handle) {
   static const uint8_t cccd_val[2] = {0x01, 0x00};
-  ble_gattc_write_flat(conn_handle, val_handle + 1, cccd_val, sizeof(cccd_val), NULL, NULL);
+  int rc = ble_gattc_write_flat(conn_handle, val_handle + 1, cccd_val, sizeof(cccd_val), NULL, NULL);
+  if (rc != 0)
+    ESP_LOGW(TAG, "CCCD write for handle %u failed rc=%d — notifications may not arrive", val_handle + 1, rc);
 }
 
 // ---------------------------------------------------------------------------
@@ -659,6 +671,106 @@ static int on_disc_chr(uint16_t conn_handle, const struct ble_gatt_error *error,
 }
 
 // ---------------------------------------------------------------------------
+// Attribute-fetch queue with error handling (upstream issue #37).
+// One Get Notification Attributes request is in flight per connection.
+// Requests are queued instead of dropped, and the in-flight one is released
+// when the iPhone answers (COMPLETE), rejects it (ATT error on the Control
+// Point write), removes the notification, or after kFetchTimeoutMs — so one
+// bad request can never block notifications again.
+// ---------------------------------------------------------------------------
+static constexpr uint32_t kFetchTimeoutMs = 3000;
+static void start_fetch(ConnState *slot, uint32_t uid, protocol::Category category);
+
+static void fetch_done(ConnState *slot) {
+  slot->fetch_pending = false;
+  if (slot->q_len > 0) {
+    uint32_t uid = slot->q_uid[0];
+    protocol::Category cat = slot->q_cat[0];
+    for (uint8_t i = 1; i < slot->q_len; i++) {
+      slot->q_uid[i - 1] = slot->q_uid[i];
+      slot->q_cat[i - 1] = slot->q_cat[i];
+    }
+    slot->q_len--;
+    start_fetch(slot, uid, cat);
+  }
+}
+
+static void enqueue_fetch(ConnState *slot, uint32_t uid, protocol::Category category) {
+  if (slot->q_len == ConnState::kFetchQueueLen) {  // full: drop the oldest waiting one
+    ESP_LOGW(TAG, "attribute queue full — dropping uid=%" PRIu32, slot->q_uid[0]);
+    for (uint8_t i = 1; i < slot->q_len; i++) {
+      slot->q_uid[i - 1] = slot->q_uid[i];
+      slot->q_cat[i - 1] = slot->q_cat[i];
+    }
+    slot->q_len--;
+  }
+  slot->q_uid[slot->q_len] = uid;
+  slot->q_cat[slot->q_len] = category;
+  slot->q_len++;
+}
+
+static void dequeue_uid(ConnState *slot, uint32_t uid) {
+  uint8_t w = 0;
+  for (uint8_t r = 0; r < slot->q_len; r++) {
+    if (slot->q_uid[r] == uid)
+      continue;
+    slot->q_uid[w] = slot->q_uid[r];
+    slot->q_cat[w] = slot->q_cat[r];
+    w++;
+  }
+  slot->q_len = w;
+}
+
+// Control Point write response. ANCS answers an unknown/removed UID with an
+// ATT error (0xA1–0xA4); upstream passed NULL here and never noticed, so a
+// rejected request wedged fetch_pending until reconnect. The sequence number
+// passed as arg identifies which fetch the response belongs to: if it no
+// longer matches the in-flight one (e.g. the UID was removed and the next
+// queued fetch already started), the response is stale and must not release
+// it.
+static int on_cp_write(uint16_t conn_handle, const struct ble_gatt_error *error, struct ble_gatt_attr *attr,
+                       void *arg) {
+  if (error == nullptr || error->status == 0)
+    return 0;
+  ConnState *slot = find_slot(conn_handle);
+  if (slot == nullptr || !slot->fetch_pending)
+    return 0;
+  uint32_t seq = (uint32_t)(uintptr_t)arg;
+  if (seq != slot->fetch_seq) {
+    ESP_LOGD(TAG, "stale ctrl_point error (seq=%" PRIu32 " != %" PRIu32 ") — ignoring", seq, slot->fetch_seq);
+    return 0;
+  }
+  ESP_LOGW(TAG, "attribute request rejected (status=0x%02x) for uid=%" PRIu32 " — moving on", error->status,
+           slot->fetch_uid);
+  fetch_done(slot);
+  return 0;
+}
+
+static void start_fetch(ConnState *slot, uint32_t uid, protocol::Category category) {
+  slot->assembler.reset(uid, s_cfg.fetch_attributes);
+  slot->fetch_uid = uid;
+  slot->fetch_category = category;
+  slot->fetch_pending = true;
+  slot->fetch_started_us = esp_timer_get_time();
+  slot->fetch_seq++;
+
+  protocol::AttributeRequest reqs[8];
+  size_t n_reqs = build_attr_requests(reqs, 8);
+  uint8_t cmd[protocol::ANCS_ATTR_BUF_SIZE];
+  size_t cmd_len = protocol::build_get_notification_attributes(uid, reqs, n_reqs, cmd, sizeof(cmd));
+  if (cmd_len == 0) {
+    fetch_done(slot);
+    return;
+  }
+  int rc = ble_gattc_write_flat(slot->conn_handle, slot->cp_handle, cmd, cmd_len, on_cp_write,
+                                (void *)(uintptr_t)slot->fetch_seq);
+  if (rc != 0) {
+    ESP_LOGW(TAG, "write ctrl_point failed rc=%d for uid=%" PRIu32 " — skipping", rc, uid);
+    fetch_done(slot);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Notification Source handler
 // ---------------------------------------------------------------------------
 static void handle_notification_source(const uint8_t *buf, uint16_t len, ConnState *slot) {
@@ -685,25 +797,15 @@ static void handle_notification_source(const uint8_t *buf, uint16_t len, ConnSta
       push_event(ev);
       register_uid_route(ns.uid, slot->conn_handle);
 
-      if (s_cfg.auto_fetch && slot->cp_handle != 0 && !s_cfg.fetch_attributes.empty() && !slot->fetch_pending) {
-        slot->assembler.reset(ns.uid, s_cfg.fetch_attributes);
-        slot->fetch_uid = ns.uid;
-        slot->fetch_category = ns.category;
-        slot->fetch_pending = true;
-
-        protocol::AttributeRequest reqs[8];
-        size_t n_reqs = build_attr_requests(reqs, 8);
-
-        uint8_t cmd[protocol::ANCS_ATTR_BUF_SIZE];
-        size_t cmd_len = protocol::build_get_notification_attributes(ns.uid, reqs, n_reqs, cmd, sizeof(cmd));
-
-        if (cmd_len > 0) {
-          int rc = ble_gattc_write_flat(slot->conn_handle, slot->cp_handle, cmd, cmd_len, NULL, NULL);
-          if (rc != 0) {
-            ESP_LOGW(TAG, "write ctrl_point failed rc=%d; will retry on next notification", rc);
-            slot->fetch_pending = false;
-          }
+      if (s_cfg.auto_fetch && slot->cp_handle != 0 && !s_cfg.fetch_attributes.empty()) {
+        if (slot->fetch_pending && esp_timer_get_time() - slot->fetch_started_us > (uint64_t)kFetchTimeoutMs * 1000) {
+          ESP_LOGW(TAG, "attribute request for uid=%" PRIu32 " timed out — moving on", slot->fetch_uid);
+          fetch_done(slot);
         }
+        if (slot->fetch_pending)
+          enqueue_fetch(slot, ns.uid, ns.category);
+        else
+          start_fetch(slot, ns.uid, ns.category);
       }
       break;
     }
@@ -720,6 +822,11 @@ static void handle_notification_source(const uint8_t *buf, uint16_t len, ConnSta
     }
 
     case protocol::EventId::REMOVED: {
+      // The notification is gone — drop any queued or in-flight fetch for it
+      // so iOS's expected ATT error (or silence) can't wedge the fetch path.
+      dequeue_uid(slot, ns.uid);
+      if (slot->fetch_pending && slot->fetch_uid == ns.uid)
+        fetch_done(slot);
       BleEvent ev{};
       ev.type = BleEventType::NOTIF_REMOVED;
       ev.uid = ns.uid;
@@ -769,10 +876,11 @@ static void handle_data_source(const uint8_t *buf, uint16_t len, ConnState *slot
       break;
 
     case protocol::DataSourceAssembler::Status::COMPLETE: {
-      slot->fetch_pending = false;
       BleEvent ev{};
       ev.type = BleEventType::ATTRIBUTES;
-      ev.uid = slot->fetch_uid;
+      // assembler.uid() is the uid the response actually belongs to — correct
+      // for both auto-fetches and manual request_attributes() calls.
+      ev.uid = slot->assembler.uid();
       ev.category = slot->fetch_category;
       ev.app_id = slot->assembler.value(protocol::AttributeId::APP_IDENTIFIER);
       ev.title = slot->assembler.value(protocol::AttributeId::TITLE);
@@ -781,6 +889,7 @@ static void handle_data_source(const uint8_t *buf, uint16_t len, ConnState *slot
       ev.date = ancs_date_to_iso8601(slot->assembler.value(protocol::AttributeId::DATE));
       ev.device_name = slot->peer_name_buf;
       push_event(ev);
+      fetch_done(slot);  // release the slot and start the next queued request
       break;
     }
 
@@ -939,8 +1048,8 @@ void AncsBle::loop() {
       continue;
     }
     slot.enc_kicked = true;
-    ESP_LOGW(TAG, "handle=%u unencrypted %ums after connect — sending SMP security request",
-             slot.conn_handle, now_ms - (uint32_t)(slot.connect_us / 1000));
+    ESP_LOGW(TAG, "handle=%u unencrypted %" PRIu32 "ms after connect — sending SMP security request", slot.conn_handle,
+             (uint32_t)(now_ms - (uint32_t)(slot.connect_us / 1000)));
     ble_gap_security_initiate(slot.conn_handle);
   }
 
